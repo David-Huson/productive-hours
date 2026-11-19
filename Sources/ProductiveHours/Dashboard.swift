@@ -587,6 +587,16 @@ struct SettingsView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Form {
+            Section("Menu-bar metrics") {
+                ForEach(MenuBarMetric.allCases, id: \.self) { metric in
+                    Toggle(metric == .remaining ? "Weekly progress bar" : metric.rawValue, isOn: Binding(get: { service.editedSettings.menuBarMetrics.contains(metric) }, set: { enabled in
+                        let chosen = Set(service.editedSettings.menuBarMetrics).subtracting([metric]).union(enabled ? [metric] : [])
+                        service.editedSettings.menuBarMetrics = MenuBarMetric.allCases.filter { chosen.contains($0) }
+                    }))
+                }
+                Toggle("Show seconds", isOn: $service.editedSettings.menuBarShowSeconds)
+                Text("Updates with tracking observations, normally every five seconds. Remaining is time to the weekly minimum. Turn off all metrics for icon only. You can also change these immediately from the menu-bar popover.").font(.caption)
+            }
             Section("Weekly target and schedule") {
                 TextField("IANA timezone", text: $service.editedSettings.timezone)
                 Picker("Week starts", selection: $service.editedSettings.weekStart) {

@@ -129,7 +129,53 @@ final class TrackingService: ObservableObject {
         }
     }
     var isCallCrediting: Bool { running && error == nil && engine.isCallCrediting }
-    var menuBarIcon: NSImage { MenuBarIconComposer.make(indicator: menuBarActivityIndicator) }
+    var liveDisplayTotals: [DayTotal] { MenuBarMetrics.totals(recorded: totals, pending: pending, settings: settings) }
+    var menuBarColumns: [(String, String)] {
+        let now = Date()
+        let live = liveDisplayTotals
+        let week = Metrics.week(containing: now, now: now, totals: live, settings: settings)
+        let today = live.first { settings.calendar.isDate($0.date, inSameDayAs: now) }?.productive ?? 0
+        func duration(_ seconds: Double) -> String { MenuBarMetrics.duration(seconds, showSeconds: settings.menuBarShowSeconds) }
+        var columns = settings.menuBarMetrics.map { metric -> (String, String) in
+            let value: String
+            switch metric {
+            case .today: value = duration(today)
+            case .week: value = duration(week.productive)
+            case .pace: value = week.status
+            case .remaining: value = duration(week.remaining)
+            case .activity: value = error != nil ? "Data gap" : !running ? "Paused" : isCallCrediting ? "Work call" : currentState.rawValue.capitalized
+            }
+            return (metric.rawValue, value)
+        }
+        if !columns.isEmpty && !settings.menuBarMetrics.contains(.activity) && (error != nil || !running) {
+            columns.append(("Tracking", error != nil ? "Data gap" : "Paused"))
+        }
+        return columns
+    }
+    var menuBarIcon: NSImage {
+        let columns = menuBarColumns
+        guard !columns.isEmpty else { return MenuBarIconComposer.make(indicator: menuBarActivityIndicator) }
+        let now = Date()
+        let week = Metrics.week(containing: now, now: now, totals: liveDisplayTotals, settings: settings)
+        return MenuBarReadoutRenderer.make(columns, weeklyProgress: week.productive / max(1, week.minimum))
+    }
+    func setMenuBarMetric(_ metric: MenuBarMetric, enabled: Bool) {
+        var updated = settings
+        let chosen = Set(settings.menuBarMetrics).subtracting([metric]).union(enabled ? [metric] : [])
+        updated.menuBarMetrics = MenuBarMetric.allCases.filter { chosen.contains($0) }
+        do {
+            try store?.save("settings", value: updated)
+            settings = updated
+            editedSettings.menuBarMetrics = updated.menuBarMetrics
+        } catch { message = "Could not save menu-bar preferences: \(error.localizedDescription)" }
+    }
+    func setMenuBarSeconds(_ enabled: Bool) {
+        var updated = settings; updated.menuBarShowSeconds = enabled
+        do {
+            try store?.save("settings", value: updated)
+            settings = updated; editedSettings.menuBarShowSeconds = enabled
+        } catch { message = "Could not save menu-bar preferences: \(error.localizedDescription)" }
+    }
     private func refreshMenuBarActivityIndicator() {
         menuBarActivityIndicator = MenuBarActivityIndicatorPolicy.resolve(
             running: running,

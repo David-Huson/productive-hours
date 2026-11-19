@@ -66,6 +66,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var activeMinutes = 2
     public var passiveMinutes = 5
     public var retentionDays = 90
+    public var menuBarMetrics: [MenuBarMetric] = [.today, .week, .pace]
+    public var menuBarShowSeconds = true
     public var notifications = false
     public var idleWarningAfterSeconds: Int?
     /// Seconds before the active→passive boundary; nil converts the legacy after-idle delay to a lead time.
@@ -102,11 +104,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         return !id.isEmpty && id.count <= 32 && id.allSatisfy(\.isNumber)
     }
     private enum CodingKeys: String, CodingKey {
-        case timezone, weekStart, minimumHours, maximumHours, workdays, startHour, endHour, activeMinutes, passiveMinutes, retentionDays, notifications, idleWarningAfterSeconds, warnBeforePassiveSeconds, warnBeforeInactiveSeconds, warnWhenEnteringPassive, warnWhenEnteringInactive, quietStart, quietEnd, browserEnabled, discordRichPresenceEnabled, discordApplicationId, discordShowDailyTotal, discordShowWeeklyTotal, discordShowWeeklyBreakdown, monitoringEnabled, hasConsented
+        case menuBarMetrics, menuBarShowSeconds, timezone, weekStart, minimumHours, maximumHours, workdays, startHour, endHour, activeMinutes, passiveMinutes, retentionDays, notifications, idleWarningAfterSeconds, warnBeforePassiveSeconds, warnBeforeInactiveSeconds, warnWhenEnteringPassive, warnWhenEnteringInactive, quietStart, quietEnd, browserEnabled, discordRichPresenceEnabled, discordApplicationId, discordShowDailyTotal, discordShowWeeklyTotal, discordShowWeeklyBreakdown, monitoringEnabled, hasConsented
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        menuBarMetrics = try values.decodeIfPresent([MenuBarMetric].self, forKey: .menuBarMetrics) ?? [.today, .week, .pace]
+        menuBarShowSeconds = try values.decodeIfPresent(Bool.self, forKey: .menuBarShowSeconds) ?? true
         timezone = try values.decode(String.self, forKey: .timezone)
         weekStart = try values.decode(Int.self, forKey: .weekStart)
         minimumHours = try values.decode(Double.self, forKey: .minimumHours)

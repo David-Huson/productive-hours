@@ -87,3 +87,11 @@ Use History chart tooltips for daily totals and the Overview untracked-time brea
 Rules support optional display names and inline Save/Revert editing. Settings changes show a floating Save/Revert bar. The menu-bar icon shows activity status. Activity alerts can warn before or when entering passive/inactive; they respect snoozes but ignore quiet hours. Weekly pace alerts still respect quiet hours. Upgrades preserve existing warning timing and saved settings.
 
 Browser hostnames expire after ten seconds. Failed reads, foreground-app changes, and tracking restarts clear attribution. Upgrades preserve recorded classifications; use the existing historical recalculation preview and undo controls to apply current rules to retained history.
+
+## Live menu-bar readouts
+
+Choose Today, Week, Pace, Weekly progress bar, and Activity from **Menu-bar metrics** in the popover. Changes save immediately without pausing tracking. The same choices are available in Settings. Turn all metrics off for the original icon. Durations use hours:minutes:seconds; Show seconds can be disabled. Readouts update with collector observations, normally every five seconds, including pending time not yet committed to disk. Remaining targets the weekly minimum. Pace uses the current reporting week and elapsed work schedule, independently of dashboard navigation.
+
+Pace uses a compact status icon. The weekly progress bar fills upward toward the weekly minimum and caps at full; exact remaining time is in the popover and accessibility label.
+
+Activity uses compact symbols: bolt for active, eye for passive, sleep for inactive, phone for a work call, pause for paused tracking, and a warning for data gaps. Hover the menu-bar readouts for full status text.

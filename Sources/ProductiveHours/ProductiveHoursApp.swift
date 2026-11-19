@@ -27,7 +27,8 @@ struct ProductiveHoursApp: App {
             PacePopover(service: service).onAppear { AppDelegate.service = service }
         } label: {
             Image(nsImage: service.menuBarIcon)
-                .accessibilityLabel(menuBarAccessibilityLabel(for: service.menuBarActivityIndicator, title: service.menuTitle))
+                .help(service.menuBarColumns.isEmpty ? service.menuTitle : service.menuBarColumns.map { "\($0.0): \($0.1)" }.joined(separator: " · "))
+                .accessibilityLabel(service.menuBarColumns.isEmpty ? menuBarAccessibilityLabel(for: service.menuBarActivityIndicator, title: service.menuTitle) : "Worktempo: " + service.menuBarColumns.map { "\($0.0) \($0.1)" }.joined(separator: ", "))
         }.menuBarExtraStyle(.window)
         Window("Worktempo", id: "dashboard") {
             Dashboard(service: service).onAppear { AppDelegate.service = service }
@@ -55,8 +56,9 @@ struct PacePopover: View {
     var body: some View {
         let now = Date()
         let calendar = service.settings.calendar
-        let week = Metrics.week(containing: now, now: now, totals: service.totals, settings: service.settings)
-        let today = service.totals.first { calendar.isDate($0.date, inSameDayAs: now) }?.productive ?? 0
+        let live = service.liveDisplayTotals
+        let week = Metrics.week(containing: now, now: now, totals: live, settings: service.settings)
+        let today = live.first { calendar.isDate($0.date, inSameDayAs: now) }?.productive ?? 0
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Worktempo").font(.headline)
@@ -105,6 +107,16 @@ struct PacePopover: View {
             if let end = service.meetingEnd {
                 Text("Work meeting until \(end.formatted(date: .omitted, time: .shortened)) · separately recorded")
                 Button("End meeting") { service.endMeeting() }
+            }
+            Menu("Menu-bar metrics") {
+                ForEach(MenuBarMetric.allCases, id: \.self) { metric in
+                    Toggle(metric == .remaining ? "Weekly progress bar" : metric.rawValue, isOn: Binding(
+                        get: { service.settings.menuBarMetrics.contains(metric) },
+                        set: { service.setMenuBarMetric(metric, enabled: $0) }))
+                }
+                Divider()
+                Toggle("Show seconds", isOn: Binding(get: { service.settings.menuBarShowSeconds }, set: { service.setMenuBarSeconds($0) }))
+                Text("Turn off all metrics for icon only")
             }
             Button("Open dashboard") { openWindow(id: "dashboard"); NSApplication.shared.activate(ignoringOtherApps: true) }
                 .buttonStyle(.borderedProminent).keyboardShortcut("d")
