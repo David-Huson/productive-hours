@@ -65,14 +65,23 @@ final class TrackingService: ObservableObject {
     private var advanceModeWarning = AdvanceModeWarningState()
     private var activityTransition = ActivityTransitionNotifier()
     private var archived: [ArchivedDay] = []
+    /// Day totals of `intervals` alone, maintained incrementally as rows are committed.
+    private var intervalTotals: [String: DayTotal] = [:]
+    /// False until the first background history load lands; pace and alerts wait for it.
+    private var historyLoaded = false
+    private var loadGeneration = 0
+    private var loading = false
+    /// Rows committed while a load is in flight; the snapshot may or may not contain them.
+    private var committedDuringLoad: [Interval] = []
     private var notificationDates: [String: Date] = [:]
     private var trace = DiagnosticTrace(fileURL: FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/ProductiveHours/Diagnostics/phase-0.json"))
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/ProductiveHours")
+    static let databaseURL = directory.appending(path: "activity.sqlite")
 
     init() {
         AppDelegate.service = self
         do {
-            let storage = try Store(url: Self.directory.appending(path: "activity.sqlite"))
+            let storage = try Store(url: Self.databaseURL)
             store = storage
             settings = try storage.load("settings", as: AppSettings.self) ?? AppSettings()
             guard settings.valid else { throw StoreError.invalidData }
@@ -82,6 +91,7 @@ final class TrackingService: ObservableObject {
             typeSnoozes = try storage.load("typeSnoozes", as: [String: Date].self) ?? [:]
             snoozedUntil = try storage.load("snoozedUntil", as: Date.self)
             forecastAlert = try storage.load("forecastAlert", as: ForecastAlertState.self) ?? ForecastAlertState()
+            lastRetention = try storage.load("lastRetention", as: Date.self) ?? .distantPast
             if let checkpoint = try storage.load("checkpoint", as: TrackingEngine.self) {
                 engine = checkpoint
                 pending += engine.recover(at: Date().epochMS)
@@ -91,7 +101,8 @@ final class TrackingService: ObservableObject {
                 if meeting.lastConfirmed > meeting.start { try storage.addManual(ManualWork(start: meeting.start, end: meeting.lastConfirmed, kind: "user_declared_meeting_recovered")) }
                 try storage.remove("meetingCheckpoint")
             }
-            refresh()
+            // History decoding and aggregation grow with retention; keep them off launch.
+            reloadHistory()
             loginEnabled = SMAppService.mainApp.status == .enabled
             collector.onObservation = { [weak self] observation in self?.observe(observation) }
             refreshMenuBarActivityIndicator()
@@ -232,12 +243,12 @@ final class TrackingService: ObservableObject {
         accepting = false; collector.stop(); running = false
         do {
             store = nil
-            let storage = try Store(url: Self.directory.appending(path: "activity.sqlite"))
+            let storage = try Store(url: Self.databaseURL)
             store = storage
             engine = try storage.load("checkpoint", as: TrackingEngine.self) ?? TrackingEngine(start: Date().epochMS)
             guard Date().epochMS >= engine.boundary else { throw CSVError.invalid("Clock is earlier than the last durable interval. Resume after the clock catches up or correct the system clock.") }
             pending = engine.recover(at: Date().epochMS)
-            error = nil; flush(); status = "Paused"
+            error = nil; flush(); reloadHistory(); status = "Paused"
         } catch { self.error = error.localizedDescription }
     }
     func start() {
@@ -334,47 +345,94 @@ final class TrackingService: ObservableObject {
     }
 
     private func periodic() {
+        runRetentionIfDue()
         if !running && error == nil && settings.hasConsented { apply(.tick, at: max(engine.boundary, Date().epochMS)); flush() }
         if let end = meetingEnd, Date() >= end { endMeeting() }
         if let start = meetingStart, let end = meetingEnd {
             do { try store?.save("meetingCheckpoint", value: MeetingCheckpoint(start: start, lastConfirmed: min(Date(), end))) }
             catch { message = "Meeting checkpoint could not be saved." }
         }
+        guard historyLoaded else { return }
         evaluateNotifications()
     }
     private func flush() {
         guard let store else { return }
         do {
-            try store.commit(pending, checkpoint: engine)
+            let committed = pending
+            try store.commit(committed, checkpoint: engine)
             pending.removeAll(); lastCommit = Date(); lastUpdated = Date()
-            if Date().timeIntervalSince(lastRetention) >= 86400 { try store.retain(settings: settings, now: Date()); lastRetention = Date() }
-            refresh()
+            absorb(committed)
+            refreshTotals()
         } catch { fail(error) }
     }
-    private func refresh() {
-        guard let store else { return }
-        do {
-            intervals = try store.intervals(); ruleRevisions = try store.ruleRevisions(); references = try store.references(); manual = try store.manualWork(); archived = try store.archives()
-            var grouped = Dictionary(uniqueKeysWithValues: Metrics.aggregate(intervals, settings: settings).map { ($0.id, $0) })
-            for archive in archived where archive.timezone == settings.timezone {
-                var value = archive.total
-                if archive.configuration.workdays != settings.workdays || archive.configuration.startHour != settings.startHour || archive.configuration.endHour != settings.endHour {
-                    value.scheduledEligible = 0; value.scheduledProductive = 0; value.scheduledUnknown = 0
-                }
-                if var existing = grouped[value.id] {
-                    existing.active += value.active; existing.passive += value.passive; existing.unproductive += value.unproductive
-                    existing.undefined += value.undefined; existing.ignored += value.ignored; existing.inactive += value.inactive; existing.unknown += value.unknown
-                    existing.scheduledEligible += value.scheduledEligible; existing.scheduledProductive += value.scheduledProductive; existing.scheduledUnknown += value.scheduledUnknown
-                    grouped[value.id] = existing
-                } else { grouped[value.id] = value }
+    /// Adds newly committed rows to in-memory history without rereading the database.
+    private func absorb(_ rows: [Interval]) {
+        guard !rows.isEmpty else { return }
+        if loading { committedDuringLoad += rows }
+        intervals.append(contentsOf: rows)
+        for day in Metrics.aggregate(rows, settings: settings) { intervalTotals[day.id, default: DayTotal(id: day.id, date: day.date)].add(day) }
+    }
+    /// Full history reload on a background read connection. Use only when stored history,
+    /// archives or aggregation settings change; ordinary commits go through `absorb`.
+    private func reloadHistory() {
+        guard store != nil else { return }
+        loadGeneration += 1
+        let generation = loadGeneration, settings = settings, url = Self.databaseURL
+        loading = true; committedDuringLoad = []
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Result { () throws -> (StoreSnapshot, [DayTotal]) in
+                let snapshot = try Store.snapshot(url: url)
+                return (snapshot, Metrics.aggregate(snapshot.intervals, settings: settings))
             }
-            totals = grouped.values.sorted { $0.date < $1.date }
-            let next = liveWeek.status
-            if next == stablePace { paceCandidate = nil }
-            else if ["Set work schedule", "Schedule not started", "Minimum met", "Target met", "Above target", "Below target"].contains(next) || ["Loading", "Set work schedule", "Schedule not started"].contains(stablePace) {
-                stablePace = next; paceCandidate = nil
-            } else if paceCandidate?.0 != next { paceCandidate = (next, Date()) }
-            else if let candidate = paceCandidate, Date().timeIntervalSince(candidate.1) >= 300 { stablePace = next; paceCandidate = nil }
+            await self?.applyHistory(result, generation: generation)
+        }
+    }
+    private func applyHistory(_ result: Result<(StoreSnapshot, [DayTotal]), Error>, generation: Int) {
+        guard generation == loadGeneration else { return }
+        loading = false
+        let extra = committedDuringLoad; committedDuringLoad = []
+        switch result {
+        case .failure(let failure): fail(failure)
+        case .success(let (snapshot, days)):
+            // Intervals never overlap and are committed in time order, so rows missing
+            // from the snapshot all start at or after its last end.
+            let cutoff = snapshot.intervals.last?.end ?? .min
+            let missing = extra.filter { $0.start >= cutoff }
+            intervalTotals = Dictionary(uniqueKeysWithValues: days.map { ($0.id, $0) })
+            intervals = snapshot.intervals
+            ruleRevisions = snapshot.ruleRevisions; references = snapshot.references; manual = snapshot.manual; archived = snapshot.archives
+            absorb(missing)
+            historyLoaded = true
+            refreshTotals()
+            refreshMenuBarActivityIndicator()
+        }
+    }
+    private func refreshTotals() {
+        guard historyLoaded else { return }
+        var grouped = intervalTotals
+        for archive in archived where archive.timezone == settings.timezone {
+            var value = archive.total
+            if archive.configuration.workdays != settings.workdays || archive.configuration.startHour != settings.startHour || archive.configuration.endHour != settings.endHour {
+                value.scheduledEligible = 0; value.scheduledProductive = 0; value.scheduledUnknown = 0
+            }
+            grouped[value.id, default: DayTotal(id: value.id, date: value.date)].add(value)
+        }
+        totals = grouped.values.sorted { $0.date < $1.date }
+        let next = liveWeek.status
+        if next == stablePace { paceCandidate = nil }
+        else if ["Set work schedule", "Schedule not started", "Minimum met", "Target met", "Above target", "Below target"].contains(next) || ["Loading", "Set work schedule", "Schedule not started"].contains(stablePace) {
+            stablePace = next; paceCandidate = nil
+        } else if paceCandidate?.0 != next { paceCandidate = (next, Date()) }
+        else if let candidate = paceCandidate, Date().timeIntervalSince(candidate.1) >= 300 { stablePace = next; paceCandidate = nil }
+    }
+    /// Daily, persisted across launches so it never runs on the launch path.
+    private func runRetentionIfDue() {
+        guard historyLoaded, !loading, let store, Date().timeIntervalSince(lastRetention) >= 86400 else { return }
+        do {
+            try store.retain(settings: settings, now: Date())
+            lastRetention = Date()
+            try store.save("lastRetention", value: lastRetention)
+            reloadHistory()
         } catch { fail(error) }
     }
     var hasUnsavedSettings: Bool { editedSettings != settings }
@@ -393,7 +451,7 @@ final class TrackingService: ObservableObject {
             try store?.save("settings", value: settings)
             error = nil
             applyDiscordConfiguration()
-            refresh()
+            reloadHistory()
             if wasRunning { start() }
         }
         catch { fail(error) }
@@ -490,12 +548,12 @@ final class TrackingService: ObservableObject {
             message = "Rules changed. Preview again before applying to history."
             return
         }
-        do { try store?.reclassify(rules: selected.rules, previousRules: rules, at: Date()); preview = nil; refresh() }
+        do { try store?.reclassify(rules: selected.rules, previousRules: rules, at: Date()); preview = nil; reloadHistory() }
         catch { fail(error) }
     }
     func undoReclassification() {
         preview = nil
-        do { if let previous = try store?.undoReclassification() { rules = previous; refresh(); message = "Last retained-history recalculation undone." } }
+        do { if let previous = try store?.undoReclassification() { rules = previous; reloadHistory(); message = "Last retained-history recalculation undone." } }
         catch { fail(error) }
     }
     func beginMeeting(minutes: Int) {
@@ -509,14 +567,14 @@ final class TrackingService: ObservableObject {
     func endMeeting() {
         guard let start = meetingStart, let plannedEnd = meetingEnd else { return }
         let end = min(Date(), plannedEnd); meetingStart = nil; meetingEnd = nil
-        do { if end > start { try store?.addManual(ManualWork(start: start, end: end)) }; try store?.remove("meetingCheckpoint"); refresh() } catch { fail(error) }
+        do { if end > start { try store?.addManual(ManualWork(start: start, end: end)) }; try store?.remove("meetingCheckpoint"); manual = try store?.manualWork() ?? manual } catch { fail(error) }
     }
     func saveReference() {
         guard referenceHours.isFinite, referenceHours >= 0, referenceHours <= 25, TimeZone(identifier: referenceTimezone) != nil, !referenceMetric.isEmpty else { message = "Enter valid reference hours, timezone and metric."; return }
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: referenceTimezone)!
         let key = Metrics.dayKey(referenceDate, calendar: calendar)
         let previous = references.filter { $0.day == key && $0.timezone == referenceTimezone && $0.metric == referenceMetric }.max { $0.importedAt < $1.importedAt }
-        do { try store?.addReference(ReferenceTotal(day: key, timezone: referenceTimezone, metric: referenceMetric, seconds: referenceHours * 3600, source: "manual", correctsID: previous?.id)); refresh() } catch { fail(error) }
+        do { try store?.addReference(ReferenceTotal(day: key, timezone: referenceTimezone, metric: referenceMetric, seconds: referenceHours * 3600, source: "manual", correctsID: previous?.id)); references = try store?.references() ?? references } catch { fail(error) }
     }
     func importCSV() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.commaSeparatedText, .plainText]; panel.allowsMultipleSelection = false
@@ -527,7 +585,7 @@ final class TrackingService: ObservableObject {
             for index in values.indices {
                 values[index].correctsID = references.filter { $0.day == values[index].day && $0.timezone == referenceTimezone && $0.metric == referenceMetric }.max { $0.importedAt < $1.importedAt }?.id
             }
-            try store?.importReferences(values); refresh(); message = "Imported \(values.count) daily reference totals."
+            try store?.importReferences(values); references = try store?.references() ?? references; message = "Imported \(values.count) daily reference totals."
         } catch { message = error.localizedDescription }
     }
     func exportCSV() {
@@ -546,7 +604,8 @@ final class TrackingService: ObservableObject {
             settings = AppSettings(); editedSettings = settings; rules = []; engine = TrackingEngine(start: Date().epochMS); pending = []; notificationDates = [:]; snoozedUntil = nil
             trace = DiagnosticTrace(fileURL: Self.directory.appending(path: "Diagnostics/phase-0.json")); typeSnoozes = [:]; forecastAlert = ForecastAlertState()
             discordPresence.shutdown()
-            error = nil; message = "Local activity, rules, references, settings and diagnostic data deleted."; refresh(); confirmDelete = false
+            intervals = []; intervalTotals = [:]; archived = []; ruleRevisions = []; references = []; manual = []; lastRetention = .distantPast
+            error = nil; message = "Local activity, rules, references, settings and diagnostic data deleted."; refreshTotals(); reloadHistory(); confirmDelete = false
             UNUserNotificationCenter.current().removeAllPendingNotificationRequests(); UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         } catch { fail(error) }
     }
