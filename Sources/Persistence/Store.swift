@@ -50,7 +50,27 @@ public final class Store {
             try protectFiles()
         } catch { sqlite3_close(db); db = nil; throw error }
     }
+    /// Reader for a database another `Store` already created. Never writes.
+    private init(readOnly url: URL) throws {
+        self.url = url
+        let status = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+        guard status == SQLITE_OK else { if let db { sqlite3_close(db) }; db = nil; throw StoreError.database(status) }
+        sqlite3_busy_timeout(db, 2000)
+    }
     deinit { sqlite3_close(db) }
+
+    /// Reads all history tables from one consistent snapshot on a private read-only
+    /// connection, so callers can load off the main actor while the owner keeps writing.
+    public static func snapshot(url: URL) throws -> StoreSnapshot {
+        let reader = try Store(readOnly: url)
+        try reader.execute("BEGIN")
+        do {
+            let value = StoreSnapshot(intervals: try reader.intervals(), ruleRevisions: try reader.ruleRevisions(),
+                                      references: try reader.references(), manual: try reader.manualWork(), archives: try reader.archives())
+            try reader.execute("COMMIT")
+            return value
+        } catch { try? reader.execute("ROLLBACK"); throw error }
+    }
 
     private func protectFiles() throws {
         for path in [url.path, url.path + "-wal", url.path + "-shm"] where FileManager.default.fileExists(atPath: path) {
@@ -189,5 +209,13 @@ public final class Store {
 
 private struct RuleAudit: Codable { var id: String; var date: Date; var before: [Interval]; var previousRules: [ClassificationRule] }
 public struct ArchivedDay: Codable, Sendable { public var id: String; public var timezone: String; public var total: DayTotal; public var configuration: AppSettings }
+
+public struct StoreSnapshot: Sendable {
+    public var intervals: [Interval]
+    public var ruleRevisions: [RuleRevision]
+    public var references: [ReferenceTotal]
+    public var manual: [ManualWork]
+    public var archives: [ArchivedDay]
+}
 
 public struct RuleRevision: Codable, Identifiable, Sendable { public var id: String; public var date: Date; public var action: String; public var rules: [ClassificationRule] }

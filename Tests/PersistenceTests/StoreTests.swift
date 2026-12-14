@@ -141,3 +141,20 @@ private func location() -> URL { FileManager.default.temporaryDirectory.appendin
     _ = try reopened.undoReclassification()
     #expect(try reopened.intervals() == [original])
 }
+@Test func readOnlySnapshotSeesCommittedHistoryWhileOwnerStaysOpen() throws {
+    let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let store = try Store(url: url)
+    var engine = TrackingEngine(start: 0); _ = engine.apply(.tick, at: 20)
+    let rows = [Interval(start: 0, end: 10, source: Source(), activity: .unknown), Interval(start: 10, end: 20, source: Source(app: "ide", productivity: .productive), activity: .active)]
+    try store.commit(rows, checkpoint: engine)
+    try store.saveRuleSet([])
+    try store.addManual(ManualWork(start: Date(timeIntervalSince1970: 0), end: Date(timeIntervalSince1970: 60)))
+    let snapshot = try Store.snapshot(url: url)
+    #expect(snapshot.intervals == rows)
+    #expect(snapshot.ruleRevisions.count == 1)
+    #expect(snapshot.manual.count == 1)
+    // The owner can keep writing after a reader has come and gone.
+    _ = engine.apply(.tick, at: 30)
+    try store.commit([Interval(start: 20, end: 30, source: Source(), activity: .inactive)], checkpoint: engine)
+    #expect(try Store.snapshot(url: url).intervals.count == 3)
+}

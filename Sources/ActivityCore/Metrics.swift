@@ -15,6 +15,16 @@ public struct DayTotal: Codable, Identifiable, Sendable {
     public var scheduledUnknown = 0.0
     public var productive: Double { active + passive }
     public var observed: Double { productive + unproductive + undefined + ignored + inactive }
+    /// Totals are additive per day, so disjoint interval sets can be aggregated separately and summed.
+    public mutating func add(_ other: DayTotal) {
+        active += other.active; passive += other.passive; unproductive += other.unproductive
+        undefined += other.undefined; ignored += other.ignored; inactive += other.inactive; unknown += other.unknown
+        scheduledEligible += other.scheduledEligible; scheduledProductive += other.scheduledProductive; scheduledUnknown += other.scheduledUnknown
+    }
+}
+
+public extension DayTotal {
+    init(id: String, date: Date) { self.id = id; self.date = date }
 }
 
 public struct WeeklyMetrics: Sendable {
@@ -65,15 +75,16 @@ public enum Metrics {
         var planned = [BurnupPoint(date: week.start, seconds: 0)]
         var actual: [BurnupPoint] = now >= week.start ? [.init(date: week.start, seconds: 0)] : []
         var scheduled = 0.0, logged = 0.0
+        let calendar = settings.calendar
         for day in week.days {
-            if let work = schedule(on: day.date, settings: settings), week.scheduledCapacity > 0 {
+            if let work = schedule(on: day.date, calendar: calendar, settings: settings), week.scheduledCapacity > 0 {
                 planned.append(.init(date: work.start, seconds: week.maximum * scheduled / week.scheduledCapacity))
                 scheduled += work.duration
                 planned.append(.init(date: work.end, seconds: week.maximum * scheduled / week.scheduledCapacity))
             }
             guard day.date < now else { continue }
             logged += day.productive
-            let end = settings.calendar.date(byAdding: .day, value: 1, to: day.date)!
+            let end = calendar.date(byAdding: .day, value: 1, to: day.date)!
             actual.append(.init(date: min(end, now), seconds: logged))
         }
         if planned.last?.date != week.end {
@@ -98,7 +109,10 @@ public enum Metrics {
         return String(format: "%04d-%02d-%02d", p.year!, p.month!, p.day!)
     }
     public static func schedule(on day: Date, settings: AppSettings) -> DateInterval? {
-        let c = settings.calendar
+        schedule(on: day, calendar: settings.calendar, settings: settings)
+    }
+    /// `settings.calendar` builds a new Calendar and TimeZone on every access; hot paths pass one in.
+    static func schedule(on day: Date, calendar c: Calendar, settings: AppSettings) -> DateInterval? {
         guard settings.workdays.contains(c.component(.weekday, from: day)) else { return nil }
         let midnight = c.startOfDay(for: day)
         guard let start = c.date(bySettingHour: settings.startHour, minute: 0, second: 0, of: midnight),
@@ -108,17 +122,26 @@ public enum Metrics {
     public static func aggregate(_ intervals: [Interval], settings: AppSettings) -> [DayTotal] {
         let c = settings.calendar
         var totals: [String: DayTotal] = [:]
+        // Intervals arrive mostly in time order, so calendar work is done once per day, not per slice.
+        struct DayContext { let start: Date; let next: Date; let dst: Date?; let key: String; let schedule: DateInterval? }
+        var context: DayContext?
         for interval in intervals where interval.end > interval.start {
             var cursor = Date(epochMS: interval.start)
             let finish = Date(epochMS: interval.end)
             while cursor < finish {
-                let day = c.startOfDay(for: cursor)
-                let next = c.date(byAdding: .day, value: 1, to: day)!
-                // Explicitly split at DST transitions as well as local midnight.
-                let dst = c.timeZone.nextDaylightSavingTimeTransition(after: cursor)
-                let end = min(finish, next, dst.map { $0 > cursor ? $0 : next } ?? next)
+                if context.map({ cursor < $0.start || cursor >= $0.next }) ?? true {
+                    let day = c.startOfDay(for: cursor)
+                    let next = c.date(byAdding: .day, value: 1, to: day)!
+                    context = DayContext(start: day, next: next, dst: c.timeZone.nextDaylightSavingTimeTransition(after: day),
+                                         key: dayKey(day, calendar: c), schedule: schedule(on: day, calendar: c, settings: settings))
+                }
+                let today = context!
+                let day = today.start, next = today.next, key = today.key
+                // Explicitly split at DST transitions as well as local midnight. A day holds at most one
+                // transition, so once the cursor passes it the next one lies beyond this day.
+                let dst = today.dst.flatMap { $0 > cursor ? $0 : nil }
+                let end = min(finish, next, dst ?? next)
                 let seconds = end.timeIntervalSince(cursor)
-                let key = dayKey(day, calendar: c)
                 var total = totals[key] ?? DayTotal(id: key, date: day)
                 let productivity: ProductivityClass = interval.source.privateBrowsing ? .ignored : interval.source.productivity
                 switch interval.activity {
@@ -133,7 +156,7 @@ public enum Metrics {
                     case .ignored: total.ignored += seconds
                     }
                 }
-                if let schedule = schedule(on: day, settings: settings) {
+                if let schedule = today.schedule {
                     let eligible = max(0, min(end, schedule.end).timeIntervalSince(max(cursor, schedule.start)))
                     if interval.activity == .unknown { total.scheduledUnknown += eligible }
                     else if productivity != .ignored || interval.activity == .inactive {
@@ -156,7 +179,7 @@ public enum Metrics {
             let day = c.date(byAdding: .day, value: offset, to: bounds.start)!
             let key = dayKey(day, calendar: c)
             days.append(totals.first { $0.id == key } ?? DayTotal(id: key, date: day))
-            if let schedule = schedule(on: day, settings: settings) {
+            if let schedule = schedule(on: day, calendar: c, settings: settings) {
                 scheduledCapacity += schedule.duration
                 capacity += max(0, schedule.end.timeIntervalSince(max(now, schedule.start)))
             }
